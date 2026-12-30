@@ -1,0 +1,1097 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>废话粉碎机</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --bg2: #171b22;
+    --ink: #eef1f6;
+    --muted: #8b94a6;
+    --accent: #7cf2c8;
+    --accent2: #ff7a6b;
+    --line: rgba(255, 255, 255, 0.09);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden;
+    background: var(--bg);
+    color: var(--ink);
+    font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+          "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    -webkit-user-select: none; user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  /* 舞台：canvas 铺满，UI 浮在上面 */
+  #stage { position: fixed; inset: 0; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  canvas.laser { cursor: crosshair; }
+  canvas.bubble { cursor: pointer; }
+
+  /* ---------- 顶部极简工具栏 ---------- */
+  #hud {
+    position: fixed; left: 0; right: 0; top: 0;
+    display: flex; align-items: center; gap: 12px;
+    padding: 14px 18px; pointer-events: none;
+    z-index: 5;
+  }
+  #hud > * { pointer-events: auto; }
+  #title {
+    font-size: 16px; font-weight: 700; letter-spacing: 0.14em;
+    color: #fff; opacity: 0.92; white-space: nowrap;
+  }
+  #title span { color: var(--accent); }
+  .spacer { flex: 1; }
+  .seg {
+    display: flex; gap: 2px; padding: 3px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--line); border-radius: 999px;
+    backdrop-filter: blur(10px);
+  }
+  button {
+    font: inherit; color: var(--muted); cursor: pointer;
+    background: transparent; border: 0; border-radius: 999px;
+    padding: 7px 13px; transition: color .15s, background .15s, transform .1s;
+    white-space: nowrap;
+  }
+  button:hover { color: var(--ink); }
+  button:active { transform: scale(0.96); }
+  .seg button.on { background: rgba(124, 242, 200, 0.16); color: var(--accent); }
+  .btn {
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--line); color: var(--ink);
+    padding: 8px 15px; backdrop-filter: blur(10px);
+  }
+  .btn:hover { background: rgba(255, 255, 255, 0.1); }
+  .btn.warm { border-color: rgba(255, 122, 107, 0.35); color: #ffb3a8; }
+  #hint {
+    position: fixed; left: 0; right: 0; bottom: 16px; text-align: center;
+    font-size: 12px; color: var(--muted); pointer-events: none; z-index: 5;
+    transition: opacity .4s; letter-spacing: 0.04em;
+  }
+  @media (max-width: 720px) {
+    #title { display: none; }
+    .btn { padding: 8px 11px; }
+    .seg button { padding: 7px 10px; font-size: 12px; }
+  }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="cv"></canvas></div>
+
+<div id="hud">
+  <div id="title">废话<span>粉碎机</span></div>
+  <div class="spacer"></div>
+  <div class="seg" id="modes">
+    <button data-mode="drag" class="on">拖拽</button>
+    <button data-mode="laser">激光</button>
+    <button data-mode="bubble">泡泡纸</button>
+  </div>
+  <button class="btn warm" id="spawn">＋ 新烦恼</button>
+  <button class="btn" id="mute">🔊</button>
+</div>
+<div id="hint">拖动卡片丢进漏斗 · 按住左键切换激光划过卡片 · 右键空白处切回拖拽</div>
+
+<script>
+(() => {
+  'use strict';
+
+  // ============================================================
+  // 0. 基础工具
+  // ============================================================
+  const TAU = Math.PI * 2;
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const randInt = (a, b) => Math.floor(rand(a, b + 1));
+  const pick = arr => arr[(Math.random() * arr.length) | 0];
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  /** 让数字在 0..1 之间按时间衰减 */
+  const approach = (v, target, dt, speed) => lerp(v, target, 1 - Math.exp(-speed * dt));
+
+  const canvas = document.getElementById('cv');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  let W = 0, H = 0, DPR = 1;
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    computeFunnel();
+  }
+  window.addEventListener('resize', resize);
+
+  // ============================================================
+  // 1. 漏斗几何（屏幕中央）
+  // ============================================================
+  const funnel = { x: 0, y: 0, mouthW: 0, throatW: 0, height: 0, glow: 0 };
+  function computeFunnel() {
+    funnel.mouthW = clamp(W * 0.30, 220, 360);
+    funnel.throatW = funnel.mouthW * 0.34;
+    funnel.height = clamp(H * 0.22, 130, 210);
+    funnel.x = W / 2;
+    funnel.y = H * 0.60;           // 漏斗口所在高度
+  }
+
+  // ============================================================
+  // 2. Web Audio 合成音效（无外部素材）
+  // ============================================================
+  const Sound = (() => {
+    let ac = null, master = null, noiseBuf = null;
+    let muted = false;
+
+    function ensure() {
+      if (ac) return ac;
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      ac = new AC();
+      master = ac.createGain();
+      master.gain.value = 0.9;
+      master.connect(ac.destination);
+      // 预生成 1 秒白噪声，裁纸/闷响都复用它
+      const len = Math.floor(ac.sampleRate * 1);
+      noiseBuf = ac.createBuffer(1, len, ac.sampleRate);
+      const d = noiseBuf.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      return ac;
+    }
+    function resume() { const a = ensure(); if (a && a.state === 'suspended') a.resume(); }
+
+    /** 噪声爆破：裁纸声 / 闷响都用它 */
+    function noise(dur, freq, q, vol, type = 'bandpass', delay = 0) {
+      const a = ensure(); if (!a || muted) return;
+      const t = a.currentTime + delay;
+      const src = a.createBufferSource();
+      src.buffer = noiseBuf;
+      src.playbackRate.value = rand(0.9, 1.15);
+      const f = a.createBiquadFilter();
+      f.type = type; f.frequency.value = freq; f.Q.value = q;
+      const g = a.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(vol, t + 0.006);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      src.connect(f); f.connect(g); g.connect(master);
+      src.start(t, Math.random() * 0.5, dur + 0.02);
+      src.stop(t + dur + 0.02);
+    }
+    /** 单音（正弦/三角），带滑音 */
+    function tone(f0, f1, dur, vol, type = 'sine', delay = 0) {
+      const a = ensure(); if (!a || muted) return;
+      const t = a.currentTime + delay;
+      const o = a.createOscillator();
+      o.type = type;
+      o.frequency.setValueAtTime(f0, t);
+      o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+      const g = a.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(vol, t + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g); g.connect(master);
+      o.start(t); o.stop(t + dur + 0.02);
+    }
+
+    return {
+      resume,
+      get muted() { return muted; },
+      toggle() {
+        muted = !muted;
+        if (ac) master.gain.value = muted ? 0 : 0.9;
+        return muted;
+      },
+      /** 清脆裁纸声：高频噪声 + 短促下滑 */
+      cut() {
+        noise(0.075, rand(3600, 5200), 1.4, 0.32, 'bandpass');
+        noise(0.035, rand(7000, 9000), 3.0, 0.14, 'highpass', 0.01);
+        tone(rand(1500, 1900), 420, 0.07, 0.06, 'triangle');
+      },
+      /** 纸张被吸入的低频闷响 */
+      thud() {
+        noise(0.22, 180, 0.9, 0.34, 'lowpass');
+        tone(120, 46, 0.26, 0.30, 'sine');
+        tone(220, 90, 0.10, 0.07, 'triangle', 0.02);
+      },
+      /** 气泡纸爆裂 */
+      pop() {
+        noise(0.05, rand(1800, 3200), 2.2, 0.26, 'bandpass');
+        tone(rand(700, 1100), 180, 0.055, 0.10, 'square');
+      },
+      /** 清屏：柔和上行 chime */
+      chime() {
+        const notes = [523.25, 659.25, 783.99, 1046.5]; // C5 E5 G5 C6
+        notes.forEach((n, i) => {
+          tone(n, n * 1.005, 0.9, 0.14, 'sine', i * 0.075);
+          tone(n * 2, n * 2, 0.5, 0.045, 'sine', i * 0.075);
+        });
+      }
+    };
+  })();
+
+  // ============================================================
+  // 3. 文案库
+  // ============================================================
+  const PHRASES = [
+    '对齐颗粒度', '在吗？', '今晚前给一版', '我们拉个群', '这个需求很简单',
+    '闭环一下', '赋能业务', '再改一版吧', '已读不回', '同步一下进度',
+    '你确认一下', '这个颜色不对', '我这边没问题', '收到，但是…', '先做出来看看',
+    '明天早上要用', '能不能便宜点', '就一个小改动', '按我说的改', '明天开会讨论',
+    '这个不难吧', '预算先砍一半', '老板说…', '打通一下链路', '把量跑起来',
+    '你懂我意思吧', '这个先放着', '回头再说', '在吗在吗', '有空吗？',
+    '顺便问一下', '能者多劳嘛', '这个是最简单的', '我朋友说…', '你再考虑下',
+    '主要是想…', '给我五分钟', '就占用你一点时间', '这个字体再大点', '你随便发挥',
+    '需求又变了', '我改主意了', '能不能今天上线', '你那边好了吗', '等一下下'
+  ];
+  const CARD_COLORS = [
+    '#f6e7b4', '#f9d3c7', '#cfe8f5', '#d6f0d2', '#e7d9f7',
+    '#fbe6a8', '#c9f0e4', '#ffd9e0', '#dfe6f2'
+  ];
+
+  // ============================================================
+  // 4. 状态容器
+  // ============================================================
+  const cards = [];       // 完整卡片
+  const shards = [];      // 纸片 / 像素碎屑
+  const bubbles = [];     // 泡泡纸气泡
+  const floaters = [];    // 飘字（清屏提示）
+
+  const state = {
+    mode: 'drag',         // 'drag' | 'laser' | 'bubble'
+    shake: 0,             // 屏幕震动强度
+    flash: 0,             // 命中闪白
+    laserGlow: 0,         // 漏斗激光灯亮度
+    time: 0,
+    cleared: 0,           // 清屏次数（无计分，仅内部用于触发 chime）
+  };
+
+  // ============================================================
+  // 5. 卡片
+  // ============================================================
+  const CARD_W = 150, CARD_H = 74;
+
+  class Card {
+    constructor(text, x, y) {
+      this.text = text;
+      this.w = CARD_W;
+      this.h = CARD_H;
+      this.x = x; this.y = y;
+      this.vx = rand(-18, 18);
+      this.vy = rand(-14, 14);
+      this.rot = rand(-0.12, 0.12);
+      this.vr = rand(-0.35, 0.35);
+      this.color = pick(CARD_COLORS);
+      this.held = false;      // 是否被拖动
+      this.pull = 0;          // 被吸入进度 0..1
+      this.sucked = false;    // 进入吸入状态
+      this.life = 0;
+      this.hitFlash = 0;      // 卡片自身闪白
+      this.grabbed = 0;       // 抓取高亮
+      this.dead = false;
+      this._wrap();           // 初始位置兜底
+    }
+
+    _wrap() {
+      // 软边界：出界时反向 + 拉回，避免卡片飘出屏幕丢失
+      const m = 40;
+      if (this.x < -m) { this.x = -m; this.vx = Math.abs(this.vx); }
+      if (this.x > W + m) { this.x = W + m; this.vx = -Math.abs(this.vx); }
+      if (this.y < -m) { this.y = -m; this.vy = Math.abs(this.vy); }
+      if (this.y > H + m) { this.y = H + m; this.vy = -Math.abs(this.vy); }
+    }
+
+    /** 命中测试（世界坐标 → 旋转后的局部坐标） */
+    contains(px, py) {
+      const dx = px - this.x, dy = py - this.y;
+      const c = Math.cos(-this.rot), s = Math.sin(-this.rot);
+      const lx = dx * c - dy * s;
+      const ly = dx * s + dy * c;
+      return Math.abs(lx) <= this.w / 2 && Math.abs(ly) <= this.h / 2;
+    }
+
+    update(dt) {
+      this.life += dt;
+      this.hitFlash = Math.max(0, this.hitFlash - dt * 4);
+      this.grabbed = approach(this.grabbed, this.held ? 1 : 0, dt, 14);
+
+      if (this.held) {
+        // 被拖动：位置由指针直接控制，只做轻微阻尼
+        this.vx = approach(this.vx, 0, dt, 10);
+        this.vy = approach(this.vy, 0, dt, 10);
+        this.vr = approach(this.vr, 0, dt, 10);
+      } else if (this.sucked) {
+        // 吸入漏斗：向喉部加速收拢并缩小
+        this.pull = Math.min(1, this.pull + dt * 2.6);
+        const e = this.pull * this.pull;
+        const tx = funnel.x, ty = funnel.y + funnel.height * 0.55;
+        this.x = lerp(this.x, tx, 1 - Math.exp(-9 * dt * (0.6 + e)));
+        this.y = lerp(this.y, ty, 1 - Math.exp(-9 * dt * (0.6 + e)));
+        this.rot = lerp(this.rot, this.rot + 0.6, dt * 2);
+        if (this.pull >= 1) this.dead = true;
+      } else {
+        // 自由漂浮：缓慢阻尼 + 轻微布朗运动
+        this.vx += rand(-10, 10) * dt;
+        this.vy += rand(-10, 10) * dt;
+        this.vx = clamp(this.vx, -70, 70);
+        this.vy = clamp(this.vy, -70, 70);
+        this.x += this.vx * dt;
+        this.y += this.vy * dt;
+        this.rot += this.vr * dt;
+        if (Math.abs(this.rot) > 0.5) this.vr *= -1;
+        this._wrap();
+      }
+    }
+
+    /** 被丢到漏斗口上方 → 开始吸入 */
+    trySuck() {
+      if (this.sucked) return false;
+      const dx = Math.abs(this.x - funnel.x);
+      const dy = this.y - funnel.y;
+      if (dx < funnel.mouthW * 0.42 && dy > -funnel.height * 0.9 && dy < funnel.height * 0.4) {
+        this.sucked = true; this.held = false; this.pull = 0;
+        state.flash = Math.max(state.flash, 0.35);
+        state.shake = Math.max(state.shake, 7);
+        state.laserGlow = 1;
+        Sound.thud();
+        burstShards(this.x, this.y, 14, this.color, 1.0);
+        return true;
+      }
+      return false;
+    }
+
+    draw(g) {
+      const scale = this.sucked ? lerp(1, 0.34, this.pull) : 1 + this.grabbed * 0.04;
+      g.save();
+      g.translate(this.x, this.y);
+      g.rotate(this.rot);
+      g.scale(scale, scale);
+
+      // 阴影
+      g.shadowColor = 'rgba(0,0,0,0.45)';
+      g.shadowBlur = 18 + this.grabbed * 12;
+      g.shadowOffsetY = 8;
+
+      const hw = this.w / 2, hh = this.h / 2;
+      // 纸面
+      g.fillStyle = this.color;
+      roundRect(g, -hw, -hh, this.w, this.h, 10);
+      g.fill();
+      g.shadowColor = 'transparent';
+
+      // 顶部一条“标签”
+      g.fillStyle = 'rgba(0,0,0,0.06)';
+      roundRect(g, -hw + 10, -hh + 10, 34, 5, 3);
+      g.fill();
+
+      // 文本（自动换行）
+      g.fillStyle = '#2b2f38';
+      g.font = '600 15px -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
+      g.textAlign = 'left'; g.textBaseline = 'middle';
+      wrapText(g, this.text, -hw + 12, 2, this.w - 24, 19);
+
+      // 抓取高亮描边
+      if (this.grabbed > 0.01) {
+        g.strokeStyle = `rgba(124,242,200,${0.8 * this.grabbed})`;
+        g.lineWidth = 2;
+        roundRect(g, -hw, -hh, this.w, this.h, 10);
+        g.stroke();
+      }
+      // 闪白
+      if (this.hitFlash > 0.01) {
+        g.fillStyle = `rgba(255,255,255,${this.hitFlash * 0.85})`;
+        roundRect(g, -hw, -hh, this.w, this.h, 10);
+        g.fill();
+      }
+      g.restore();
+    }
+  }
+
+  function roundRect(g, x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    g.beginPath();
+    g.moveTo(x + r, y);
+    g.arcTo(x + w, y, x + w, y + h, r);
+    g.arcTo(x + w, y + h, x, y + h, r);
+    g.arcTo(x, y + h, x, y, r);
+    g.arcTo(x, y, x + w, y, r);
+    g.closePath();
+  }
+
+  /** 简单按字宽换行，最多 maxLines 行 */
+  function wrapText(g, text, x, y, maxW, lineH, maxLines = 3) {
+    let line = '', row = 0;
+    for (const ch of text) {
+      if (g.measureText(line + ch).width > maxW && line) {
+        g.fillText(line, x, y + row * lineH);
+        line = ch; row++;
+        if (row >= maxLines) { return; }
+      } else line += ch;
+    }
+    if (line) g.fillText(line, x, y + row * lineH);
+  }
+
+  // ============================================================
+  // 6. 碎屑系统（纸片 / 像素）
+  // ============================================================
+  function spawnShard(x, y, vx, vy, size, color, life) {
+    shards.push({
+      x, y, vx, vy,
+      size: size || rand(3, 7),
+      color,
+      rot: rand(0, TAU),
+      vr: rand(-9, 9),
+      life: life || rand(0.7, 1.5),
+      maxLife: life || 1.5,
+      shape: Math.random() < 0.35 ? 'pixel' : 'paper',
+      drag: rand(0.86, 0.96),
+      gravity: rand(220, 520)
+    });
+  }
+
+  /** 围绕一点爆开若干碎屑 */
+  function burstShards(x, y, n, color, power = 1) {
+    for (let i = 0; i < n; i++) {
+      const a = rand(0, TAU), sp = rand(40, 260) * power;
+      spawnShard(x + rand(-10, 10), y + rand(-10, 10),
+        Math.cos(a) * sp, Math.sin(a) * sp - 40,
+        rand(3, 8), color);
+    }
+  }
+
+  /** 沿着切割线洒落碎屑 */
+  function burstAlongLine(x1, y1, x2, y2, color, n = 8) {
+    for (let i = 0; i < n; i++) {
+      const t = Math.random();
+      const x = lerp(x1, x2, t), y = lerp(y1, y2, t);
+      spawnShard(x, y, rand(-120, 120), rand(-160, 60), rand(3, 7), color);
+    }
+  }
+
+  function updateShards(dt) {
+    for (let i = shards.length - 1; i >= 0; i--) {
+      const s = shards[i];
+      s.life -= dt;
+      if (s.life <= 0) { shards.splice(i, 1); continue; }
+      s.vy += s.gravity * dt;
+      s.vx *= s.drag; s.vy *= s.drag;
+      s.x += s.vx * dt; s.y += s.vy * dt;
+      s.rot += s.vr * dt;
+    }
+  }
+
+  function drawShards(g) {
+    for (const s of shards) {
+      const a = clamp(s.life / s.maxLife, 0, 1);
+      g.save();
+      g.globalAlpha = a;
+      g.translate(s.x, s.y);
+      g.rotate(s.rot);
+      g.fillStyle = s.color;
+      if (s.shape === 'pixel') {
+        g.fillRect(-s.size / 2, -s.size / 2, s.size, s.size);
+      } else {
+        g.beginPath();
+        g.moveTo(-s.size, -s.size * 0.6);
+        g.lineTo(s.size * 0.9, -s.size * 0.5);
+        g.lineTo(s.size * 0.6, s.size * 0.7);
+        g.lineTo(-s.size * 0.7, s.size * 0.5);
+        g.closePath();
+        g.fill();
+      }
+      g.restore();
+    }
+  }
+
+  // ============================================================
+  // 7. 激光切割：把卡片沿一条直线切成两块，变成会掉落的纸片
+  // ============================================================
+  /**
+   * 用直线 p1→p2 切开卡片：
+   * 求直线与卡片四条边的交点，取卡片内部那一段作为切口，
+   * 然后沿切口生成两半多边形，交给碎屑系统（带旋转、重力、消失）。
+   */
+  function sliceCard(card, p1, p2) {
+    const nx = -(p2.y - p1.y), ny = (p2.x - p1.x);
+    const len = Math.hypot(nx, ny) || 1;
+    const n = { x: nx / len, y: ny / len };
+
+    // 把卡片四角转到世界坐标，判断符号
+    const hw = card.w / 2, hh = card.h / 2;
+    const c = Math.cos(card.rot), s = Math.sin(card.rot);
+    const corners = [
+      [-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]
+    ].map(([lx, ly]) => ({
+      x: card.x + lx * c - ly * s,
+      y: card.y + lx * s + ly * c
+    }));
+
+    const side = p => (p.x - p1.x) * n.x + (p.y - p1.y) * n.y;
+    const signs = corners.map(side);
+
+    // 全在同一侧 → 没切到
+    if (signs.every(v => v >= 0) || signs.every(v => v <= 0)) return false;
+
+    // 求交点（沿多边形边插值）
+    const hits = [];
+    for (let i = 0; i < 4; i++) {
+      const a = corners[i], b = corners[(i + 1) % 4];
+      const sa = signs[i], sb = signs[(i + 1) % 4];
+      if ((sa < 0 && sb >= 0) || (sa >= 0 && sb < 0)) {
+        const t = sa / (sa - sb);
+        hits.push({ x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t) });
+      }
+    }
+    if (hits.length < 2) return false;
+    const A = hits[0], B = hits[1];
+
+    // 把卡片中心投影到切口上，得到切割点
+    const mid = { x: card.x, y: card.y };
+    const cutMid = { x: (A.x + B.x) / 2, y: (A.y + B.y) / 2 };
+
+    // 生成两半：沿法线方向各自飞开
+    for (const dir of [1, -1]) {
+      const off = 1.2 * dir;
+      spawnShard(mid.x, mid.y,
+        n.x * 140 * dir + rand(-40, 40),
+        n.y * 140 * dir + rand(-90, 20),
+        card.h * 0.32, card.color, rand(0.8, 1.3));
+      // 额外的纸屑
+      for (let i = 0; i < 3; i++) {
+        spawnShard(cutMid.x, cutMid.y,
+          n.x * 90 * dir + rand(-70, 70), rand(-160, 40),
+          rand(3, 7), card.color);
+      }
+    }
+    // 切口的“锯齿纸屑”
+    burstAlongLine(A.x, A.y, B.x, B.y, card.color, 10);
+
+    // 命中反馈
+    state.flash = Math.max(state.flash, 0.28);
+    state.shake = Math.max(state.shake, 4.5);
+    state.laserGlow = 1;
+    card.hitFlash = 1;
+    return true;
+  }
+
+  // ============================================================
+  // 8. 泡泡纸覆盖层
+  // ============================================================
+  const BUBBLE_R = 17;
+  function buildBubbles() {
+    bubbles.length = 0;
+    const step = BUBBLE_R * 2.05;
+    const cols = Math.ceil(W / step), rows = Math.ceil(H / step);
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const x = c * step + step / 2 + (r % 2 ? step / 2 : 0);
+        const y = r * step + step / 2;
+        bubbles.push({ x, y, popped: 0, phase: Math.random() * TAU });
+      }
+    }
+  }
+
+  function popBubbleAt(px, py) {
+    let poppedAny = false;
+    for (const b of bubbles) {
+      if (b.popped > 0) continue;
+      const d = Math.hypot(px - b.x, py - b.y);
+      if (d < BUBBLE_R * 1.15) {
+        b.popped = 1;
+        poppedAny = true;
+        Sound.pop();
+        burstShards(b.x, b.y, 5, '#cfe8f5', 0.6);
+        state.shake = Math.max(state.shake, 1.6);
+        break;
+      }
+    }
+    return poppedAny;
+  }
+
+  function updateBubbles(dt) {
+    for (const b of bubbles) {
+      if (b.popped > 0) b.popped = Math.max(0, b.popped - dt * 3.2);
+    }
+  }
+
+  function drawBubbles(g) {
+    for (const b of bubbles) {
+      const p = b.popped;
+      if (p >= 1) {
+        // 已瘪：淡环
+        g.strokeStyle = 'rgba(160,200,225,0.16)';
+        g.lineWidth = 1.5;
+        g.beginPath();
+        g.arc(b.x, b.y, BUBBLE_R * 0.92, 0, TAU);
+        g.stroke();
+        continue;
+      }
+      const scale = 1 - p * 0.55;
+      const alpha = 1 - p * 0.55;
+      const r = BUBBLE_R * scale;
+      g.save();
+      g.globalAlpha = alpha;
+      // 气泡主体
+      const grd = g.createRadialGradient(b.x - r * 0.35, b.y - r * 0.4, r * 0.1, b.x, b.y, r);
+      grd.addColorStop(0, 'rgba(255,255,255,0.55)');
+      grd.addColorStop(0.55, 'rgba(170,215,240,0.18)');
+      grd.addColorStop(1, 'rgba(120,170,205,0.10)');
+      g.fillStyle = grd;
+      g.beginPath();
+      g.arc(b.x, b.y, r, 0, TAU);
+      g.fill();
+      // 高光
+      g.strokeStyle = 'rgba(200,235,255,0.55)';
+      g.lineWidth = 1.2;
+      g.beginPath();
+      g.arc(b.x, b.y, r, Math.PI * 1.05, Math.PI * 1.55);
+      g.stroke();
+      g.restore();
+    }
+  }
+
+  // ============================================================
+  // 9. 漏斗 / 碎纸口绘制
+  // ============================================================
+  function drawFunnel(g) {
+    const { x, y, mouthW, throatW, height } = funnel;
+    const glow = state.laserGlow;
+
+    // 漏斗内壁（梯形）
+    const mouthL = x - mouthW / 2, mouthR = x + mouthW / 2;
+    const throatL = x - throatW / 2, throatR = x + throatW / 2;
+    const bottomY = y + height;
+
+    // 内部发光（吸入时更亮）
+    const ig = g.createLinearGradient(0, y, 0, bottomY);
+    ig.addColorStop(0, `rgba(124,242,200,${0.06 + glow * 0.18})`);
+    ig.addColorStop(1, `rgba(124,242,200,${0.02 + glow * 0.10})`);
+    g.fillStyle = ig;
+    g.beginPath();
+    g.moveTo(mouthL, y);
+    g.lineTo(mouthR, y);
+    g.lineTo(throatR, bottomY);
+    g.lineTo(throatL, bottomY);
+    g.closePath();
+    g.fill();
+
+    // 漏斗边缘线
+    g.strokeStyle = `rgba(124,242,200,${0.55 + glow * 0.4})`;
+    g.lineWidth = 2;
+    g.beginPath();
+    g.moveTo(mouthL, y); g.lineTo(throatL, bottomY);
+    g.moveTo(mouthR, y); g.lineTo(throatR, bottomY);
+    g.stroke();
+
+    // 入口的“刀刃”横条
+    g.strokeStyle = `rgba(255,255,255,${0.75 + glow * 0.25})`;
+    g.lineWidth = 3;
+    g.lineCap = 'round';
+    g.beginPath();
+    g.moveTo(mouthL - 8, y);
+    g.lineTo(mouthR + 8, y);
+    g.stroke();
+    g.lineCap = 'butt';
+
+    // 喉部暗口
+    g.fillStyle = 'rgba(8,10,14,0.9)';
+    roundRect(g, throatL - 6, bottomY - 6, throatW + 12, 16, 6);
+    g.fill();
+
+    // 两侧的支撑脚
+    g.strokeStyle = 'rgba(255,255,255,0.10)';
+    g.lineWidth = 2;
+    g.beginPath();
+    g.moveTo(throatL, bottomY); g.lineTo(throatL - 18, bottomY + 26);
+    g.moveTo(throatR, bottomY); g.lineTo(throatR + 18, bottomY + 26);
+    g.stroke();
+
+    // 呼吸光晕
+    const halo = g.createRadialGradient(x, y, 10, x, y, mouthW * 0.9);
+    halo.addColorStop(0, `rgba(124,242,200,${0.10 + glow * 0.22})`);
+    halo.addColorStop(1, 'rgba(124,242,200,0)');
+    g.fillStyle = halo;
+    g.beginPath();
+    g.arc(x, y, mouthW * 0.9, 0, TAU);
+    g.fill();
+  }
+
+  // ============================================================
+  // 10. 输入处理（鼠标 + 触控板 + 触屏）
+  // ============================================================
+  const pointer = {
+    x: 0, y: 0, down: false,
+    dragCard: null,
+    laser: { active: false, x: 0, y: 0, px: 0, py: 0, trail: [] },
+    bubbleHold: false
+  };
+
+  function toLocal(e) {
+    const r = canvas.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  }
+
+  /** 找到指针下最上层的卡片 */
+  function cardAt(px, py) {
+    for (let i = cards.length - 1; i >= 0; i--) {
+      if (!cards[i].dead && !cards[i].sucked && cards[i].contains(px, py)) return cards[i];
+    }
+    return null;
+  }
+
+  function onDown(e) {
+    if (e.button === 2) return;
+    Sound.resume();
+    const p = toLocal(e);
+    pointer.x = p.x; pointer.y = p.y;
+
+    if (state.mode === 'bubble') {
+      pointer.bubbleHold = true;
+      popBubbleAt(p.x, p.y);
+      return;
+    }
+    if (state.mode === 'laser') {
+      pointer.laser.active = true;
+      pointer.laser.x = p.x; pointer.laser.y = p.y;
+      pointer.laser.px = p.x; pointer.laser.py = p.y;
+      pointer.laser.trail.length = 0;
+      return;
+    }
+    // 拖拽模式
+    const card = cardAt(p.x, p.y);
+    if (card) {
+      card.held = true;
+      card.vx = 0; card.vy = 0;
+      pointer.dragCard = card;
+      pointer.down = true;
+      canvas.style.cursor = 'grabbing';
+    }
+  }
+
+  function onMove(e) {
+    const p = toLocal(e);
+    pointer.x = p.x; pointer.y = p.y;
+
+    if (state.mode === 'bubble') {
+      if (pointer.bubbleHold) popBubbleAt(p.x, p.y);
+      return;
+    }
+
+    if (state.mode === 'laser' && pointer.laser.active) {
+      // 沿移动路径做线段与卡片相交检测
+      const l = pointer.laser;
+      l.px = l.x; l.py = l.y;
+      l.x = p.x; l.y = p.y;
+      l.trail.push({ x: p.x, y: p.y, t: state.time });
+      if (l.trail.length > 24) l.trail.shift();
+
+      for (let i = cards.length - 1; i >= 0; i--) {
+        const card = cards[i];
+        if (card.dead || card.sucked) continue;
+        // 线段是否与卡片矩形相交（用切割函数判断，切到就处理）
+        if (segmentHitsCard(l.px, l.py, l.x, l.y, card)) {
+          if (sliceCard(card, { x: l.px, y: l.py }, { x: l.x, y: l.y })) {
+            cards.splice(i, 1);
+            Sound.cut();
+            checkClear();
+          }
+        }
+      }
+      return;
+    }
+
+    // 拖拽模式：更新抓取状态与悬停光标
+    if (pointer.dragCard) {
+      const c = pointer.dragCard;
+      const nx = p.x, ny = p.y;
+      // 用速度让甩出更自然
+      c.vx = (nx - c.x) * 8;
+      c.vy = (ny - c.y) * 8;
+      c.x = nx; c.y = ny;
+      c.rot = approach(c.rot, 0, 0.016, 8);
+    } else {
+      canvas.style.cursor = cardAt(p.x, p.y) ? 'grab' : 'default';
+    }
+  }
+
+  /** 快速判断线段是否穿过卡片（包围盒 + 符号测试） */
+  function segmentHitsCard(x1, y1, x2, y2, card) {
+    // 粗略包围盒
+    const r = Math.max(card.w, card.h) * 0.8;
+    if (Math.min(x1, x2) > card.x + r || Math.max(x1, x2) < card.x - r) return false;
+    if (Math.min(y1, y2) > card.y + r || Math.max(y1, y2) < card.y - r) return false;
+    // 精确：线段两端点在卡片局部坐标中的符号
+    const c = Math.cos(-card.rot), s = Math.sin(-card.rot);
+    const lx1 = (x1 - card.x) * c - (y1 - card.y) * s;
+    const ly1 = (x1 - card.x) * s + (y1 - card.y) * c;
+    const lx2 = (x2 - card.x) * c - (y2 - card.y) * s;
+    const ly2 = (x2 - card.x) * s + (y2 - card.y) * c;
+    const hw = card.w / 2, hh = card.h / 2;
+    // 两端都在同一侧则不相交
+    if (lx1 > hw && lx2 > hw) return false;
+    if (lx1 < -hw && lx2 < -hw) return false;
+    if (ly1 > hh && ly2 > hh) return false;
+    if (ly1 < -hh && ly2 < -hh) return false;
+    return true;
+  }
+
+  function onUp(e) {
+    pointer.bubbleHold = false;
+    if (state.mode === 'laser') {
+      pointer.laser.active = false;
+      return;
+    }
+    if (pointer.dragCard) {
+      const c = pointer.dragCard;
+      c.held = false;
+      pointer.dragCard = null;
+      pointer.down = false;
+      canvas.style.cursor = 'grab';
+      c.trySuck();
+    }
+  }
+
+  // 右键：从激光模式快速切回拖拽
+  canvas.addEventListener('contextmenu', e => {
+    e.preventDefault();
+    if (state.mode !== 'drag') setMode('drag');
+  });
+
+  canvas.addEventListener('pointerdown', e => {
+    canvas.setPointerCapture && canvas.setPointerCapture(e.pointerId);
+    onDown(e);
+  });
+  canvas.addEventListener('pointermove', onMove);
+  canvas.addEventListener('pointerup', onUp);
+  canvas.addEventListener('pointercancel', onUp);
+  canvas.addEventListener('pointerleave', () => { pointer.bubbleHold = false; });
+
+  // ============================================================
+  // 11. 模式切换 & 工具栏
+  // ============================================================
+  const modeButtons = [...document.querySelectorAll('#modes button')];
+  function setMode(mode) {
+    state.mode = mode;
+    modeButtons.forEach(b => b.classList.toggle('on', b.dataset.mode === mode));
+    canvas.classList.toggle('laser', mode === 'laser');
+    canvas.classList.toggle('bubble', mode === 'bubble');
+    canvas.style.cursor = mode === 'laser' ? 'crosshair' : mode === 'bubble' ? 'pointer' : 'grab';
+    if (mode === 'bubble' && bubbles.length === 0) buildBubbles();
+    if (mode !== 'bubble') { pointer.bubbleHold = false; }
+    // 切换模式时清空抓取状态
+    if (pointer.dragCard) { pointer.dragCard.held = false; pointer.dragCard = null; }
+    pointer.laser.active = false;
+  }
+  modeButtons.forEach(b => b.addEventListener('click', () => setMode(b.dataset.mode)));
+
+  document.getElementById('spawn').addEventListener('click', () => {
+    Sound.resume();
+    spawnCard();
+  });
+
+  const muteBtn = document.getElementById('mute');
+  muteBtn.addEventListener('click', () => {
+    Sound.resume();
+    const m = Sound.toggle();
+    muteBtn.textContent = m ? '🔇' : '🔊';
+  });
+
+  // ============================================================
+  // 12. 生成卡片 / 清屏检测
+  // ============================================================
+  function spawnCard(text) {
+    const margin = 110;
+    // 尽量从屏幕边缘外侧飘入
+    const edge = randInt(0, 3);
+    let x, y;
+    if (edge === 0) { x = rand(margin, W - margin); y = H + 60; }
+    else if (edge === 1) { x = rand(margin, W - margin); y = -60; }
+    else if (edge === 2) { x = -80; y = rand(margin, H - margin); }
+    else { x = W + 80; y = rand(margin, H - margin); }
+
+    // 避免直接生成在漏斗口正上方
+    if (Math.abs(x - funnel.x) < funnel.mouthW * 0.7 && Math.abs(y - funnel.y) < funnel.height) {
+      x += (x < funnel.x ? -1 : 1) * funnel.mouthW;
+    }
+
+    const card = new Card(text || pick(PHRASES), x, y);
+    cards.push(card);
+    return card;
+  }
+
+  /** 清屏：卡片全没了就放一声 chime */
+  function checkClear() {
+    const alive = cards.some(c => !c.dead && !c.sucked);
+    if (!alive && state.cleared >= 0) {
+      state.cleared++;
+      Sound.chime();
+      floaters.push({
+        x: funnel.x, y: funnel.y - funnel.height * 0.9,
+        text: pick(['清空啦～', '世界安静了', '清爽！', '干净了']),
+        life: 1.6, maxLife: 1.6
+      });
+    }
+  }
+
+  // ============================================================
+  // 13. 主循环
+  // ============================================================
+  let last = performance.now();
+  let spawnTimer = 0;
+  let autoSpawn = 3.2;   // 自动生成间隔（秒）
+
+  function update(dt) {
+    state.time += dt;
+
+    // 震动 / 闪白 / 激光灯 衰减
+    state.shake = approach(state.shake, 0, dt, 9);
+    state.flash = approach(state.flash, 0, dt, 8);
+    state.laserGlow = approach(state.laserGlow, 0, dt, 3.5);
+
+    // 自动飘出新卡片（无压力，慢慢来）
+    spawnTimer += dt;
+    if (spawnTimer > autoSpawn) {
+      spawnTimer = 0;
+      if (cards.length < 12) spawnCard();
+    }
+
+    // 卡片
+    for (let i = cards.length - 1; i >= 0; i--) {
+      const c = cards[i];
+      c.update(dt);
+      if (c.dead) {
+        cards.splice(i, 1);
+        checkClear();
+      }
+    }
+
+    updateShards(dt);
+    updateBubbles(dt);
+
+    // 飘字
+    for (let i = floaters.length - 1; i >= 0; i--) {
+      const f = floaters[i];
+      f.life -= dt;
+      f.y -= dt * 28;
+      if (f.life <= 0) floaters.splice(i, 1);
+    }
+
+    // 激光轨迹老化
+    const l = pointer.laser;
+    while (l.trail.length && state.time - l.trail[0].t > 0.22) l.trail.shift();
+  }
+
+  function render() {
+    // 屏幕震动偏移
+    const sx = state.shake > 0.05 ? rand(-1, 1) * state.shake : 0;
+    const sy = state.shake > 0.05 ? rand(-1, 1) * state.shake : 0;
+
+    ctx.save();
+    ctx.translate(sx, sy);
+
+    // 背景（深色渐变 + 细微网格）
+    const bg = ctx.createRadialGradient(W / 2, H * 0.5, 60, W / 2, H * 0.5, Math.max(W, H) * 0.75);
+    bg.addColorStop(0, '#1b212b');
+    bg.addColorStop(1, '#0c0e12');
+    ctx.fillStyle = bg;
+    ctx.fillRect(-20, -20, W + 40, H + 40);
+
+    drawFunnel(ctx);
+    drawShards(ctx);
+
+    // 卡片（被拖动的置顶）
+    for (const c of cards) if (!c.held) c.draw(ctx);
+    for (const c of cards) if (c.held) c.draw(ctx);
+
+    // 激光
+    if (state.mode === 'laser' && pointer.laser.active) {
+      drawLaser(ctx);
+    }
+
+    // 泡泡纸覆盖层
+    if (state.mode === 'bubble') drawBubbles(ctx);
+
+    // 飘字
+    for (const f of floaters) {
+      const a = clamp(f.life / f.maxLife, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.fillStyle = '#7cf2c8';
+      ctx.font = '700 22px -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(f.text, f.x, f.y);
+      ctx.restore();
+    }
+
+    ctx.restore();
+
+    // 命中闪白（整屏叠加）
+    if (state.flash > 0.01) {
+      ctx.fillStyle = `rgba(255,255,255,${state.flash * 0.5})`;
+      ctx.fillRect(0, 0, W, H);
+    }
+  }
+
+  function drawLaser(g) {
+    const l = pointer.laser;
+    if (!l.trail.length) return;
+    g.save();
+    g.lineCap = 'round'; g.lineJoin = 'round';
+    // 外发光
+    g.strokeStyle = 'rgba(255,120,90,0.35)';
+    g.lineWidth = 12;
+    g.shadowColor = 'rgba(255,120,90,0.9)';
+    g.shadowBlur = 18;
+    strokeTrail(g, l.trail);
+    // 核心
+    g.strokeStyle = '#fff3ee';
+    g.lineWidth = 2.5;
+    g.shadowBlur = 0;
+    strokeTrail(g, l.trail);
+    // 刀尖光点
+    g.fillStyle = '#fff';
+    g.beginPath();
+    g.arc(l.x, l.y, 3.5, 0, TAU);
+    g.fill();
+    g.restore();
+  }
+
+  function strokeTrail(g, trail) {
+    g.beginPath();
+    g.moveTo(trail[0].x, trail[0].y);
+    for (let i = 1; i < trail.length; i++) g.lineTo(trail[i].x, trail[i].y);
+    g.stroke();
+  }
+
+  function frame(now) {
+    const dt = Math.min((now - last) / 1000, 1 / 30);
+    last = now;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  // ============================================================
+  // 14. 启动
+  // ============================================================
+  function boot() {
+    resize();
+    buildBubbles();
+    // 初始给几张卡片，避免空屏
+    for (let i = 0; i < 4; i++) {
+      const c = spawnCard();
+      c.x = rand(120, W - 120);
+      c.y = rand(140, H - 200);
+      c.vx = rand(-25, 25); c.vy = rand(-20, 20);
+    }
+    setMode('drag');
+    requestAnimationFrame(frame);
+  }
+
+  boot();
+})();
+</script>
+</body>
+</html>
